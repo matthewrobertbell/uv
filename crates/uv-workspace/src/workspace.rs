@@ -12,7 +12,7 @@ use std::sync::Arc;
 use uv_distribution_types::RequirementScope;
 
 use glob::{GlobError, MatchOptions, Pattern, PatternError, glob};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use rustc_hash::{FxHashSet, FxHasher};
 use tracing::{debug, trace, warn};
 
@@ -1266,9 +1266,21 @@ impl Workspace {
             .join(normalized_glob.as_ref())
             .to_string_lossy()
             .to_string();
-            for member_root in glob(&absolute_glob)
-                .map_err(|err| WorkspaceErrorKind::Pattern(absolute_glob.clone(), err))?
+            // A literal member needs one lookup, including for dangling symlinks,
+            // instead of a glob walk that checks every ancestor of the workspace.
+            let paths = if normalized_glob.is_relative()
+                && !normalized_glob.starts_with("..")
+                && !member_glob.as_str().contains(['*', '?', '[', ']'])
             {
+                let path = workspace_root.simplified().join(normalized_glob.as_ref());
+                let entry = path.symlink_metadata().is_ok().then_some(Ok(path));
+                Either::Left(entry.into_iter())
+            } else {
+                let matches = glob(&absolute_glob)
+                    .map_err(|err| WorkspaceErrorKind::Pattern(absolute_glob.clone(), err))?;
+                Either::Right(matches)
+            };
+            for member_root in paths {
                 let member_root = member_root
                     .map_err(|err| WorkspaceErrorKind::GlobWalk(absolute_glob.clone(), err))?;
                 if external_cache_root
@@ -3602,13 +3614,23 @@ mod tests {
             requires-python = ">=3.12"
 
             [tool.uv.workspace]
-            members = ["./packages/*", "../external-*"]
+            members = ["./packages/included", "./missing", "single", "./packages/*", "../external-*"]
             exclude = [
                 "packages/excluded-borrowed-*",
                 "./ignored/../packages/excluded",
                 "./packages/./excluded-glob-*",
                 "../external-excluded",
             ]
+            "#,
+        )?;
+
+        // The literal member under a root containing glob metacharacters must be
+        // discovered even though it isn't covered by either wildcard pattern.
+        root.child("single").child("pyproject.toml").write_str(
+            r#"
+            [project]
+            name = "single"
+            version = "0.1.0"
             "#,
         )?;
 
@@ -3654,7 +3676,8 @@ mod tests {
         [
           "albatross",
           "external-included",
-          "included"
+          "included",
+          "single"
         ]
         "#
         );

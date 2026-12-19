@@ -4976,6 +4976,7 @@ impl Lock {
                         root,
                         package,
                         database,
+                        packages.get(&package.id.name),
                         &mut source_tree_metadata,
                     )
                     .await?
@@ -5117,6 +5118,7 @@ impl Lock {
                         root,
                         package,
                         database,
+                        packages.get(&package.id.name),
                         &mut source_tree_metadata,
                     )
                     .await?
@@ -5451,6 +5453,7 @@ impl Lock {
                     root,
                     package,
                     database,
+                    None,
                     source_tree_metadata,
                 )
                 .await?;
@@ -6049,6 +6052,7 @@ impl Lock {
                     root,
                     package,
                     database,
+                    None,
                     source_tree_metadata,
                 )
                 .await?
@@ -6199,10 +6203,18 @@ impl Lock {
         root: &Path,
         package: &Package,
         database: &DistributionDatabase<'_, Context>,
+        member: Option<&WorkspaceMember>,
     ) -> Result<Option<SourceTreeRequiresDist>, LockError> {
         let parent = root.join(source_tree);
         let path = parent.join("pyproject.toml");
-        match fs_err::tokio::read_to_string(&path).await {
+        // Workspace discovery has already read this manifest. A package with the same
+        // name at a different path must still be checked against its own file.
+        let contents = if let Some(member) = member.filter(|member| member.root() == &parent) {
+            Ok(Cow::Borrowed(member.pyproject_toml().raw.as_str()))
+        } else {
+            fs_err::tokio::read_to_string(&path).await.map(Cow::Owned)
+        };
+        match contents {
             Ok(contents) => {
                 let pyproject_toml = PyProjectToml::from_toml(&contents, path.user_display())
                     .map_err(|err| LockErrorKind::InvalidPyprojectToml {
@@ -6251,6 +6263,7 @@ impl Lock {
         root: &Path,
         package: &Package,
         database: &DistributionDatabase<'_, Context>,
+        member: Option<&WorkspaceMember>,
         cache: &mut FxHashMap<PackageId, Option<SourceTreeRequiresDist>>,
     ) -> Result<Option<SourceTreeRequiresDist>, LockError> {
         if let Some(metadata) = cache.get(&package.id) {
@@ -6258,7 +6271,7 @@ impl Lock {
         }
 
         let metadata =
-            Self::source_tree_requires_dist(source_tree, root, package, database).await?;
+            Self::source_tree_requires_dist(source_tree, root, package, database, member).await?;
         cache.insert(package.id.clone(), metadata.clone());
         Ok(metadata)
     }
